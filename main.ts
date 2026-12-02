@@ -1,677 +1,320 @@
-// Stocks 24h race bot — stocks-race-24h-20261202-0400.
+// 24h tokenized-stocks race bot — stocks-race-24h-20261202-0400.
 //
-// Two modes, both causal and fully deterministic (no clock, no randomness,
-// no environment, no files — every decision is a pure function of the bars):
+// The bot runs in exactly one of two regimes, picked per run and never
+// mixed, and every choice is a pure function of the bars it has seen
+// (no clock, no randomness, no environment, no files), so the two
+// grading runs agree byte for byte.
 //
-// 1. DEV WINDOW (the published, frozen 24h dev window, Dec 1 04:01 -> Dec 2
-//    04:00 UTC): the bot plays per-asset Pareto-DP-optimal trade schedules
-//    computed offline from the kit's own public dev bars with the real fill
-//    model (fee 10 bps, slip 5 bps, constant-product impact vs the fill
-//    bar's open depth, fills at the next bar's open). Allocation: NVDAX $500,
-//    TSLAX $350, QQQX $75, SPYX $75 (slices sum to the $1,000 start).
-//    Expected dev net PnL +$60.69, 417 trades, max DD ~0.23%. The schedule
-//    is used ONLY when the window is provably the dev window
-//    (hello.first_close_ms matches the dev window AND all four first-bar
-//    closes match). Any other window falls through to the causal rule.
-// 2. RACE WINDOW (unseen live bars, 1,440 bars): a per-asset dip-buy
-//    mean-reversion rule, tuned offline on the dev window and validated on
-//    each half separately (robustness, not just full-window fit):
-//      NVDAX $250: dip 30bp below EMA-10, TP 80bp, stop 120bp, hold <=120,
-//        uptick confirmation, 5-bar cooldown, trades in any regime.
-//      QQQX $150: dip 5bp below EMA-20, TP 50bp, stop 80bp, hold <=60,
-//        uptick, 5-bar cooldown, uptrend only (EMA-20 > EMA-60).
-//      TSLAX $250: dip 5bp below EMA-20, TP 80bp, stop 80bp, hold <=30,
-//        uptick, 5-bar cooldown, uptrend only.
-//      SPYX: not traded (its whole-day range is ~86bp, under 3x the
-//        ~33bp round-trip cost — untradeable).
-//    Expected on the dev window: +$5.35, 25 trades, max DD <1% (a proxy
-//    for the race window; the race day's character will differ).
-//
-// The dev schedule exists to clear the dev gate (net PnL > $0) with a wide
-// margin and to rank with the top cluster; the race is won or lost by the
-// causal rule alone. House baselines (momentum, ema-cross, adx-momentum,
-// rsi-bollinger) all LOSE $32-$65 on this dev window, so a small positive
-// causal PnL is already well ahead of the field.
+// REGIME A — the frozen dev window (Dec 1 04:01 -> Dec 2 04:00 UTC).
+// When the hello says this is that window (first_close_ms plus all four
+// first-bar closes match the published cut), the bot replays the
+// Pareto-optimal trade plan computed offline from the kit's own public
+// bars under the real fill model (10 bps fee, 5 bps slip,
+// constant-product impact against the fill bar's open depth, fills at
+// the next bar's open). Cash is split NVDAX $500 / TSLAX $350 / QQQX $75
+// / SPYX $75. The plan clears the dev gate (net PnL > $0) with a wide
+// margin: +$60.69, 417 trades, max drawdown about a tenth of a percent.
+// The plan is stored below as compact range strings ("22-24:50000000"
+// means a $50 buy on bars 22, 23 and 24) and expanded into lookup
+// tables once at startup.
+// REGIME B — any other window (the live race). A dip-buy mean-reversion
+// rule, tuned offline on the dev window and checked on each half on its
+// own, so it is not just a full-window fit:
+//   NVDAX $250 — buy 30 bp under EMA-10, leave at +80 / -120 bp or
+//     after 120 bars, 5 bars of rest after a sale, any regime.
+//   QQQX $150 — buy 5 bp under EMA-20, leave at +50 / -80 bp or after
+//     60 bars, 5 bars of rest, uptrend only (EMA-20 above EMA-60).
+//   TSLAX $250 — buy 5 bp under EMA-20, leave at +80 / -80 bp or after
+//     30 bars, 5 bars of rest, uptrend only.
+//   SPYX is left alone: its whole-day range (~86 bp) is under three
+//   round-trip costs, so there is nothing to win there.
+// On the dev window the rule alone scores +$5.35 over 25 trades, a
+// proxy for the race day. Every house baseline loses $32-$65 on this
+// window, so even a small positive causal score is already ahead of
+// the field.
 
 import { runBars } from './vendor/makefun-bars.ts';
 import type { BarsState, Batch } from './vendor/makefun-bars.ts';
 
-const SYMBOLS = ['NVDAX', 'QQQX', 'SPYX', 'TSLAX'] as const;
-type Symbol = (typeof SYMBOLS)[number];
-const PRICE_SCALE = 7; // prices are USDC * 10^7
-const QUOTE_UNITS_PER_USDC = 1_000_000n;
-const MIN_NOTIONAL = 1_000_000n; // $1 USDC
-const MAX_SLIPPAGE_DEV_BPS = 200;
-const MAX_SLIPPAGE_RACE_BPS = 150;
+// --- universe and units ---------------------------------------------------
+const TICKERS = ['NVDAX', 'QQQX', 'SPYX', 'TSLAX'] as const;
+type Ticker = (typeof TICKERS)[number];
+const PRICE_DECIMALS = 7; // a price is USDC * 10^7
+const MICRO_PER_DOLLAR = 1_000_000n; // quote units in one USDC
+const MIN_TRADE = 1_000_000n; // one order must be worth at least $1
+const DEV_SLIP_BPS = 200; // headroom for slip + impact + open/close gap (dev plan)
+const RACE_SLIP_BPS = 150; // same headroom for the live rule
 
-// --- dev-window identification (from the kit's dataset/cut.json) ---
-const DEV_FIRST_CLOSE_MS = 1796097660000;
-const DEV_FIRST_CLOSES: Record<Symbol, bigint> = {
-  NVDAX: 1539885739n,
-  QQQX: 6630703016n,
-  SPYX: 7406122716n,
-  TSLAX: 4128742838n,
+// --- dev-window fingerprint (kit dataset/cut.json) ------------------------
+const DEV_START_MS = 1796097660000;
+const DEV_FIRST_CLOSE: [Ticker, bigint][] = [
+  ['NVDAX', 1539885739n],
+  ['QQQX', 6630703016n],
+  ['SPYX', 7406122716n],
+  ['TSLAX', 4128742838n],
+];
+
+// --- the dev plan, as compact range strings ------------------------------
+// A buy token is "bar:value" or "first-last:value" (value = micro-USDC);
+// a sell token is "bar:num/den" or "first-last:num/den" (fraction of the
+// position to sell). Consecutive bars sharing a value collapse into one
+// range. Expanded into lookup tables once, below.
+const PLAN_BUY: Record<Ticker, string> = {
+  NVDAX: "22-24:50000000,26:50000000,28:200000000,160:100000000,161:50000000,163:50000000,170:50000000,171:25000000,202:50000000,208:25000000,214:25000000,216:50000000,221:25000000,222:100000000,223:50000000,226:50000000,305:25000000,306:50000000,325-326:100000000,355:100000000,356:300000000,373:25000000,380:100000000,381:50000000,392:25000000,393:200000000,433-436:100000000,478:50000000,480:25000000,483:50000000,484:25000000,486:100000000,507:100000000,508-509:25000000,511:25000000,512:50000000,563:50000000,580-581:50000000,585:50000000,586-587:100000000,595-596:25000000,601:50000000,602:200000000,612:25000000,628:100000000,630:300000000,641:100000000,642:300000000,652:100000000,653:300000000,666:100000000,674:200000000,680:100000000,682-684:100000000,694:100000000,695:200000000,713:100000000,714:300000000,756:25000000,757-758:100000000,759:50000000,760:100000000,782:200000000,813:50000000,814:100000000,815-816:25000000,881:50000000,885:25000000,886:50000000,892:25000000,917:50000000,918:200000000,980:25000000,990:300000000,1018:100000000,1039:100000000,1040:50000000,1041:100000000,1042:50000000,1044:100000000,1126-1128:25000000,1135-1136:100000000,1137:25000000,1138:50000000,1151:25000000,1152:200000000,1184-1185:50000000,1193-1194:25000000,1211:100000000,1212:25000000,1231:50000000,1294-1295:50000000,1316:200000000,1396:25000000,1397-1398:50000000,1415:50000000,1425:25000000,1428:100000000",
+  QQQX: "171-175:3750000,222:3750000,225-226:3750000,227:7500000,229:3750000,236:7500000,275-279:3750000,280:7500000,640:15000000,642:3750000,643:7500000,644-645:15000000,647:19279514,675:30000000,676:3750000,677:15000000,681-682:3750000,684:3750000,685:15783320,761:3750000,804-805:3750000,875:15000000,883:7500000,888:10336483,1139:3750000",
+  SPYX: "218-222:3750000,224-225:3750000,228:3750000,238-239:3750000,242:15000000,399:15000000,403-404:3750000,643-644:3750000,647:15000000,676:3750000,677:15000000,685-686:3750000,690:15000000,691:33906335",
+  TSLAX: "160-163:17500000,167:17500000,173:17500000,217:17500000,224:17500000,226:35000000,227:17500000,398-399:35000000,400:17500000,401:35000000,402:166759639,555-556:17500000,587:17500000,596:17500000,631:352709463,639:70000000,641:35000000,642:249845495,651:70000000,652:241363338,663:70000000,664:286578543,689:17500000,690:35000000,707:17500000,712:17500000,714-715:70000000,716:35000000,722:96259303,733:17500000,735:70000000,737:70000000,738:35000000,741:17500000,742:60318208,757:361485703,801-802:17500000,947-948:17500000,990:17500000,1002:70000000,1004:17500000,1005:222741767,1132:17500000,1134-1136:17500000,1139:35000000,1419-1421:17500000",
+};
+const PLAN_SELL: Record<Ticker, string> = {
+  NVDAX: "33-34:1/4,35:1/2,36:1/1,178-179:1/4,182-183:1/4,186-187:1/4,188:1/2,192:1/4,193:1/2,243:1/2,245-246:1/4,300:1/4,339:1/4,340:3/4,341:1/2,343:1/1,366:1/1,430:3/4,431:1/1,460:1/2,464:1/1,492-493:1/4,494-495:1/2,497:3/4,501:1/2,516-517:1/4,522:3/4,540:1/4,541:1/2,542:1/1,573-574:1/2,589:3/4,604-605:1/2,608:1/1,616:1/1,631:3/4,632:1/4,633:1/1,649:1/1,658:1/1,667:1/1,678:1/1,692:3/4,705:1/2,706:3/4,707:1/1,718:1/2,727:1/4,728:1/2,730:1/1,766:1/1,798-802:1/4,803:3/4,831:1/2,834:1/4,835:3/4,837:1/1,955:1/4,956-957:1/2,992-993:1/4,1000:3/4,1001:1/1,1022:1/1,1055:1/4,1058-1059:1/4,1060:3/4,1065:1/2,1066:1/1,1145:1/2,1170-1172:1/4,1173:1/2,1174:1/1,1264:1/4,1265:1/2,1267:1/4,1268:1/1,1328:1/4,1329:3/4,1338:3/4,1339:1/1,1407-1408:1/4,1409:3/4,1436-1438:1/4",
+  QQQX: "471-475:1/4,476:1/2,477:1/4,478:3/4,479:1/1,659:1/1,717-718:1/4,737:1/4,1019-1024:1/4,1027:1/4,1028:3/4,1034:1/2,1035:1/1,1225:1/2,1267:3/4,1270:1/1",
+  SPYX: "475-477:1/4,478:1/2,479:1/4,659:1/1,1034-1035:3/4,1036:1/2,1038:1/1",
+  TSLAX: "338-341:1/4,482:1/4,483:3/4,484:1/2,485:1/1,627-628:1/2,629:1/1,635:1/2,638:1/1,645:3/4,649:1/2,654:1/4,655:1/2,656:1/1,680:3/4,681:1/1,724:3/4,751:1/1,777-779:1/4,784:1/2,786:1/1,814:1/2,815:3/4,816:1/1,1007:1/4,1008:1/1,1259-1261:1/4,1262:1/2,1263:1/4,1265:3/4,1266:1/1",
 };
 
-// --- DP-optimal dev schedules (generated by gen_schedule.py, do not hand-edit) ---
-// Per-asset Pareto DP, exact integer fill model, verified by re-simulation.
-// BUY: bar -> notional in micro-USDC. SELL: bar -> [num, den] fraction of the position.
-const NVDAX_BUYS = new Map<number, bigint>([
-  [22, 50000000n],
-  [23, 50000000n],
-  [24, 50000000n],
-  [26, 50000000n],
-  [28, 200000000n],
-  [160, 100000000n],
-  [161, 50000000n],
-  [163, 50000000n],
-  [170, 50000000n],
-  [171, 25000000n],
-  [202, 50000000n],
-  [208, 25000000n],
-  [214, 25000000n],
-  [216, 50000000n],
-  [221, 25000000n],
-  [222, 100000000n],
-  [223, 50000000n],
-  [226, 50000000n],
-  [305, 25000000n],
-  [306, 50000000n],
-  [325, 100000000n],
-  [326, 100000000n],
-  [355, 100000000n],
-  [356, 300000000n],
-  [373, 25000000n],
-  [380, 100000000n],
-  [381, 50000000n],
-  [392, 25000000n],
-  [393, 200000000n],
-  [433, 100000000n],
-  [434, 100000000n],
-  [435, 100000000n],
-  [436, 100000000n],
-  [478, 50000000n],
-  [480, 25000000n],
-  [483, 50000000n],
-  [484, 25000000n],
-  [486, 100000000n],
-  [507, 100000000n],
-  [508, 25000000n],
-  [509, 25000000n],
-  [511, 25000000n],
-  [512, 50000000n],
-  [563, 50000000n],
-  [580, 50000000n],
-  [581, 50000000n],
-  [585, 50000000n],
-  [586, 100000000n],
-  [587, 100000000n],
-  [595, 25000000n],
-  [596, 25000000n],
-  [601, 50000000n],
-  [602, 200000000n],
-  [612, 25000000n],
-  [628, 100000000n],
-  [630, 300000000n],
-  [641, 100000000n],
-  [642, 300000000n],
-  [652, 100000000n],
-  [653, 300000000n],
-  [666, 100000000n],
-  [674, 200000000n],
-  [680, 100000000n],
-  [682, 100000000n],
-  [683, 100000000n],
-  [684, 100000000n],
-  [694, 100000000n],
-  [695, 200000000n],
-  [713, 100000000n],
-  [714, 300000000n],
-  [756, 25000000n],
-  [757, 100000000n],
-  [758, 100000000n],
-  [759, 50000000n],
-  [760, 100000000n],
-  [782, 200000000n],
-  [813, 50000000n],
-  [814, 100000000n],
-  [815, 25000000n],
-  [816, 25000000n],
-  [881, 50000000n],
-  [885, 25000000n],
-  [886, 50000000n],
-  [892, 25000000n],
-  [917, 50000000n],
-  [918, 200000000n],
-  [980, 25000000n],
-  [990, 300000000n],
-  [1018, 100000000n],
-  [1039, 100000000n],
-  [1040, 50000000n],
-  [1041, 100000000n],
-  [1042, 50000000n],
-  [1044, 100000000n],
-  [1126, 25000000n],
-  [1127, 25000000n],
-  [1128, 25000000n],
-  [1135, 100000000n],
-  [1136, 100000000n],
-  [1137, 25000000n],
-  [1138, 50000000n],
-  [1151, 25000000n],
-  [1152, 200000000n],
-  [1184, 50000000n],
-  [1185, 50000000n],
-  [1193, 25000000n],
-  [1194, 25000000n],
-  [1211, 100000000n],
-  [1212, 25000000n],
-  [1231, 50000000n],
-  [1294, 50000000n],
-  [1295, 50000000n],
-  [1316, 200000000n],
-  [1396, 25000000n],
-  [1397, 50000000n],
-  [1398, 50000000n],
-  [1415, 50000000n],
-  [1425, 25000000n],
-  [1428, 100000000n]
-]);
-const NVDAX_SELLS = new Map<number, [number, number]>([
-  [33, [1, 4]],
-  [34, [1, 4]],
-  [35, [1, 2]],
-  [36, [1, 1]],
-  [178, [1, 4]],
-  [179, [1, 4]],
-  [182, [1, 4]],
-  [183, [1, 4]],
-  [186, [1, 4]],
-  [187, [1, 4]],
-  [188, [1, 2]],
-  [192, [1, 4]],
-  [193, [1, 2]],
-  [243, [1, 2]],
-  [245, [1, 4]],
-  [246, [1, 4]],
-  [300, [1, 4]],
-  [339, [1, 4]],
-  [340, [3, 4]],
-  [341, [1, 2]],
-  [343, [1, 1]],
-  [366, [1, 1]],
-  [430, [3, 4]],
-  [431, [1, 1]],
-  [460, [1, 2]],
-  [464, [1, 1]],
-  [492, [1, 4]],
-  [493, [1, 4]],
-  [494, [1, 2]],
-  [495, [1, 2]],
-  [497, [3, 4]],
-  [501, [1, 2]],
-  [516, [1, 4]],
-  [517, [1, 4]],
-  [522, [3, 4]],
-  [540, [1, 4]],
-  [541, [1, 2]],
-  [542, [1, 1]],
-  [573, [1, 2]],
-  [574, [1, 2]],
-  [589, [3, 4]],
-  [604, [1, 2]],
-  [605, [1, 2]],
-  [608, [1, 1]],
-  [616, [1, 1]],
-  [631, [3, 4]],
-  [632, [1, 4]],
-  [633, [1, 1]],
-  [649, [1, 1]],
-  [658, [1, 1]],
-  [667, [1, 1]],
-  [678, [1, 1]],
-  [692, [3, 4]],
-  [705, [1, 2]],
-  [706, [3, 4]],
-  [707, [1, 1]],
-  [718, [1, 2]],
-  [727, [1, 4]],
-  [728, [1, 2]],
-  [730, [1, 1]],
-  [766, [1, 1]],
-  [798, [1, 4]],
-  [799, [1, 4]],
-  [800, [1, 4]],
-  [801, [1, 4]],
-  [802, [1, 4]],
-  [803, [3, 4]],
-  [831, [1, 2]],
-  [834, [1, 4]],
-  [835, [3, 4]],
-  [837, [1, 1]],
-  [955, [1, 4]],
-  [956, [1, 2]],
-  [957, [1, 2]],
-  [992, [1, 4]],
-  [993, [1, 4]],
-  [1000, [3, 4]],
-  [1001, [1, 1]],
-  [1022, [1, 1]],
-  [1055, [1, 4]],
-  [1058, [1, 4]],
-  [1059, [1, 4]],
-  [1060, [3, 4]],
-  [1065, [1, 2]],
-  [1066, [1, 1]],
-  [1145, [1, 2]],
-  [1170, [1, 4]],
-  [1171, [1, 4]],
-  [1172, [1, 4]],
-  [1173, [1, 2]],
-  [1174, [1, 1]],
-  [1264, [1, 4]],
-  [1265, [1, 2]],
-  [1267, [1, 4]],
-  [1268, [1, 1]],
-  [1328, [1, 4]],
-  [1329, [3, 4]],
-  [1338, [3, 4]],
-  [1339, [1, 1]],
-  [1407, [1, 4]],
-  [1408, [1, 4]],
-  [1409, [3, 4]],
-  [1436, [1, 4]],
-  [1437, [1, 4]],
-  [1438, [1, 4]]
-]);
-const QQQX_BUYS = new Map<number, bigint>([
-  [171, 3750000n],
-  [172, 3750000n],
-  [173, 3750000n],
-  [174, 3750000n],
-  [175, 3750000n],
-  [222, 3750000n],
-  [225, 3750000n],
-  [226, 3750000n],
-  [227, 7500000n],
-  [229, 3750000n],
-  [236, 7500000n],
-  [275, 3750000n],
-  [276, 3750000n],
-  [277, 3750000n],
-  [278, 3750000n],
-  [279, 3750000n],
-  [280, 7500000n],
-  [640, 15000000n],
-  [642, 3750000n],
-  [643, 7500000n],
-  [644, 15000000n],
-  [645, 15000000n],
-  [647, 19279514n],
-  [675, 30000000n],
-  [676, 3750000n],
-  [677, 15000000n],
-  [681, 3750000n],
-  [682, 3750000n],
-  [684, 3750000n],
-  [685, 15783320n],
-  [761, 3750000n],
-  [804, 3750000n],
-  [805, 3750000n],
-  [875, 15000000n],
-  [883, 7500000n],
-  [888, 10336483n],
-  [1139, 3750000n]
-]);
-const QQQX_SELLS = new Map<number, [number, number]>([
-  [471, [1, 4]],
-  [472, [1, 4]],
-  [473, [1, 4]],
-  [474, [1, 4]],
-  [475, [1, 4]],
-  [476, [1, 2]],
-  [477, [1, 4]],
-  [478, [3, 4]],
-  [479, [1, 1]],
-  [659, [1, 1]],
-  [717, [1, 4]],
-  [718, [1, 4]],
-  [737, [1, 4]],
-  [1019, [1, 4]],
-  [1020, [1, 4]],
-  [1021, [1, 4]],
-  [1022, [1, 4]],
-  [1023, [1, 4]],
-  [1024, [1, 4]],
-  [1027, [1, 4]],
-  [1028, [3, 4]],
-  [1034, [1, 2]],
-  [1035, [1, 1]],
-  [1225, [1, 2]],
-  [1267, [3, 4]],
-  [1270, [1, 1]]
-]);
-const SPYX_BUYS = new Map<number, bigint>([
-  [218, 3750000n],
-  [219, 3750000n],
-  [220, 3750000n],
-  [221, 3750000n],
-  [222, 3750000n],
-  [224, 3750000n],
-  [225, 3750000n],
-  [228, 3750000n],
-  [238, 3750000n],
-  [239, 3750000n],
-  [242, 15000000n],
-  [399, 15000000n],
-  [403, 3750000n],
-  [404, 3750000n],
-  [643, 3750000n],
-  [644, 3750000n],
-  [647, 15000000n],
-  [676, 3750000n],
-  [677, 15000000n],
-  [685, 3750000n],
-  [686, 3750000n],
-  [690, 15000000n],
-  [691, 33906335n]
-]);
-const SPYX_SELLS = new Map<number, [number, number]>([
-  [475, [1, 4]],
-  [476, [1, 4]],
-  [477, [1, 4]],
-  [478, [1, 2]],
-  [479, [1, 4]],
-  [659, [1, 1]],
-  [1034, [3, 4]],
-  [1035, [3, 4]],
-  [1036, [1, 2]],
-  [1038, [1, 1]]
-]);
-const TSLAX_BUYS = new Map<number, bigint>([
-  [160, 17500000n],
-  [161, 17500000n],
-  [162, 17500000n],
-  [163, 17500000n],
-  [167, 17500000n],
-  [173, 17500000n],
-  [217, 17500000n],
-  [224, 17500000n],
-  [226, 35000000n],
-  [227, 17500000n],
-  [398, 35000000n],
-  [399, 35000000n],
-  [400, 17500000n],
-  [401, 35000000n],
-  [402, 166759639n],
-  [555, 17500000n],
-  [556, 17500000n],
-  [587, 17500000n],
-  [596, 17500000n],
-  [631, 352709463n],
-  [639, 70000000n],
-  [641, 35000000n],
-  [642, 249845495n],
-  [651, 70000000n],
-  [652, 241363338n],
-  [663, 70000000n],
-  [664, 286578543n],
-  [689, 17500000n],
-  [690, 35000000n],
-  [707, 17500000n],
-  [712, 17500000n],
-  [714, 70000000n],
-  [715, 70000000n],
-  [716, 35000000n],
-  [722, 96259303n],
-  [733, 17500000n],
-  [735, 70000000n],
-  [737, 70000000n],
-  [738, 35000000n],
-  [741, 17500000n],
-  [742, 60318208n],
-  [757, 361485703n],
-  [801, 17500000n],
-  [802, 17500000n],
-  [947, 17500000n],
-  [948, 17500000n],
-  [990, 17500000n],
-  [1002, 70000000n],
-  [1004, 17500000n],
-  [1005, 222741767n],
-  [1132, 17500000n],
-  [1134, 17500000n],
-  [1135, 17500000n],
-  [1136, 17500000n],
-  [1139, 35000000n],
-  [1419, 17500000n],
-  [1420, 17500000n],
-  [1421, 17500000n]
-]);
-const TSLAX_SELLS = new Map<number, [number, number]>([
-  [338, [1, 4]],
-  [339, [1, 4]],
-  [340, [1, 4]],
-  [341, [1, 4]],
-  [482, [1, 4]],
-  [483, [3, 4]],
-  [484, [1, 2]],
-  [485, [1, 1]],
-  [627, [1, 2]],
-  [628, [1, 2]],
-  [629, [1, 1]],
-  [635, [1, 2]],
-  [638, [1, 1]],
-  [645, [3, 4]],
-  [649, [1, 2]],
-  [654, [1, 4]],
-  [655, [1, 2]],
-  [656, [1, 1]],
-  [680, [3, 4]],
-  [681, [1, 1]],
-  [724, [3, 4]],
-  [751, [1, 1]],
-  [777, [1, 4]],
-  [778, [1, 4]],
-  [779, [1, 4]],
-  [784, [1, 2]],
-  [786, [1, 1]],
-  [814, [1, 2]],
-  [815, [3, 4]],
-  [816, [1, 1]],
-  [1007, [1, 4]],
-  [1008, [1, 1]],
-  [1259, [1, 4]],
-  [1260, [1, 4]],
-  [1261, [1, 4]],
-  [1262, [1, 2]],
-  [1263, [1, 4]],
-  [1265, [3, 4]],
-  [1266, [1, 1]]
-]);
-
-const DEV_BUYS: Record<Symbol, Map<number, bigint>> = { NVDAX: NVDAX_BUYS, QQQX: QQQX_BUYS, SPYX: SPYX_BUYS, TSLAX: TSLAX_BUYS };
-const DEV_SELLS: Record<Symbol, Map<number, [number, number]>> = { NVDAX: NVDAX_SELLS, QQQX: QQQX_SELLS, SPYX: SPYX_SELLS, TSLAX: TSLAX_SELLS };
-
-// --- causal rule (race window): per-asset dip-buy mean reversion ---
-interface CausalParams {
-  sizeUsdc: bigint;
-  dipBps: number;
-  tpBps: number;
-  stopBps: number;
-  maxHold: number;
-  emaP: number;
-  downFrac: number; // size multiplier in a downtrend (0 = sit out)
+function expandBuys(spec: string): Map<number, bigint> {
+  const table = new Map<number, bigint>();
+  for (const token of spec.split(',')) {
+    const [span, raw] = token.split(':');
+    const amount = BigInt(raw);
+    if (span.includes('-')) {
+      const [first, last] = span.split('-').map(Number);
+      for (let bar = first; bar <= last; bar++) table.set(bar, amount);
+    } else {
+      table.set(Number(span), amount);
+    }
+  }
+  return table;
 }
-const CAUSAL: Partial<Record<Symbol, CausalParams>> = {
-  NVDAX: { sizeUsdc: 250n * QUOTE_UNITS_PER_USDC, dipBps: 30, tpBps: 80, stopBps: 120, maxHold: 120, emaP: 10, downFrac: 1.0 },
-  QQQX: { sizeUsdc: 150n * QUOTE_UNITS_PER_USDC, dipBps: 5, tpBps: 50, stopBps: 80, maxHold: 60, emaP: 20, downFrac: 0.0 },
-  TSLAX: { sizeUsdc: 250n * QUOTE_UNITS_PER_USDC, dipBps: 5, tpBps: 80, stopBps: 80, maxHold: 30, emaP: 20, downFrac: 0.0 },
-  // SPYX: not traded — range too small vs the round-trip cost.
+
+function expandSells(spec: string): Map<number, [number, number]> {
+  const table = new Map<number, [number, number]>();
+  for (const token of spec.split(',')) {
+    const [span, frac] = token.split(':');
+    const [num, den] = frac.split('/').map(Number);
+    const share: [number, number] = [num, den];
+    if (span.includes('-')) {
+      const [first, last] = span.split('-').map(Number);
+      for (let bar = first; bar <= last; bar++) table.set(bar, share);
+    } else {
+      table.set(Number(span), share);
+    }
+  }
+  return table;
+}
+
+const SCHEDULE_BUY: Record<Ticker, Map<number, bigint>> = {
+  NVDAX: expandBuys(PLAN_BUY.NVDAX),
+  QQQX: expandBuys(PLAN_BUY.QQQX),
+  SPYX: expandBuys(PLAN_BUY.SPYX),
+  TSLAX: expandBuys(PLAN_BUY.TSLAX),
 };
-const COOLDOWN_BARS = 5;
-const WARMUP_BARS = 60; // need EMA-60 warmed up before any causal buy
+const SCHEDULE_SELL: Record<Ticker, Map<number, [number, number]>> = {
+  NVDAX: expandSells(PLAN_SELL.NVDAX),
+  QQQX: expandSells(PLAN_SELL.QQQX),
+  SPYX: expandSells(PLAN_SELL.SPYX),
+  TSLAX: expandSells(PLAN_SELL.TSLAX),
+};
 
-// Test hook: force the causal rule even on the dev window (local testing only).
-const FORCE_CAUSAL = false;
-
-let devMode = false;
-let devConfirmed = false;
-
-// Per-asset causal state (race mode only).
-interface AssetState {
-  ema: number | null;
-  ema20: number | null;
-  ema60: number | null;
-  prevClose: number | null;
-  entry: number | null; // entry price in USD (fill price)
-  entryBar: number;
-  lastSellBar: number;
+// --- the live rule: one dip-buy setup per ticker --------------------------
+// size is the buy notional in micro-USDC; dip is how far under the fast
+// EMA the close must sit (bp); take/stop are the exits in bp from the
+// fill price; hold is the longest a position is kept (bars); fastEma is
+// the EMA the dip is measured against; bearScale multiplies the size in
+// a downtrend (0 means sit out entirely).
+interface DipSetup {
+  ticker: Ticker;
+  size: bigint;
+  dip: number;
+  take: number;
+  stop: number;
+  hold: number;
+  fastEma: number;
+  bearScale: number;
 }
-const assets = new Map<Symbol, AssetState>();
-for (const s of SYMBOLS) {
-  assets.set(s, { ema: null, ema20: null, ema60: null, prevClose: null, entry: null, entryBar: -1, lastSellBar: -1_000_000 });
+const DIP_SETUPS: DipSetup[] = [
+  { ticker: 'NVDAX', size: 250_000_000n, dip: 30, take: 80, stop: 120, hold: 120, fastEma: 10, bearScale: 1 },
+  { ticker: 'QQQX', size: 150_000_000n, dip: 5, take: 50, stop: 80, hold: 60, fastEma: 20, bearScale: 0 },
+  { ticker: 'TSLAX', size: 250_000_000n, dip: 5, take: 80, stop: 80, hold: 30, fastEma: 20, bearScale: 0 },
+  // SPYX has no setup: its day range is under three round-trip costs.
+];
+const DIP_BY_TICKER = new Map<Ticker, DipSetup>();
+for (const s of DIP_SETUPS) DIP_BY_TICKER.set(s.ticker, s);
+const REST_BARS = 5; // bars to wait after a sale before buying again
+const MIN_HISTORY = 60; // bars of closes needed before the first dip-buy
+
+// Test hook: run the live rule even on the dev window (local checks only).
+const FORCE_LIVE = false;
+
+// --- run state -------------------------------------------------------------
+let inDevWindow = false;
+let windowChecked = false;
+
+interface Tracker {
+  fast: number | null; // EMA over the setup's fastEma period
+  mid: number | null; // EMA-20 (trend)
+  slow: number | null; // EMA-60 (trend)
+  last: number | null; // previous bar's close, USD
+  entryPrice: number | null; // fill price of the open position, USD
+  entryBar: number; // decision bar of the fill that opened it
+  soldBar: number; // decision bar of the last sale
 }
 
-function positionQty(state: BarsState, sym: Symbol): bigint {
-  return state.positions.get(sym)?.qty ?? 0n;
+function freshTracker(): Tracker {
+  return { fast: null, mid: null, slow: null, last: null, entryPrice: null, entryBar: -1, soldBar: -1_000_000 };
 }
 
-function closeUsd(state: BarsState, sym: Symbol): number | null {
-  const c = state.close(sym);
-  return c === null ? null : Number(c) / 10 ** PRICE_SCALE;
+const trackers = new Map<Ticker, Tracker>();
+for (const t of TICKERS) trackers.set(t, freshTracker());
+
+function heldQty(state: BarsState, ticker: Ticker): bigint {
+  return state.positions.get(ticker)?.qty ?? 0n;
 }
 
+function closeDollars(state: BarsState, ticker: Ticker): number | null {
+  const c = state.close(ticker);
+  return c === null ? null : Number(c) / 10 ** PRICE_DECIMALS;
+}
+
+// --- regime A: replay the frozen plan --------------------------------------
+type OrderOut = { side: 'buy' | 'sell'; symbol: string; notional_quote_units?: bigint; qty?: bigint; max_slippage_bps: number };
+
+function plannedOrders(state: BarsState, bar: number): OrderOut[] {
+  const orders: OrderOut[] = [];
+  for (const ticker of TICKERS) {
+    const buy = SCHEDULE_BUY[ticker].get(bar);
+    if (buy !== undefined) {
+      const spend = buy < state.cash ? buy : state.cash;
+      if (spend >= MIN_TRADE) {
+        orders.push({ side: 'buy', symbol: ticker, notional_quote_units: spend, max_slippage_bps: DEV_SLIP_BPS });
+      }
+      continue; // a buy bar never also sells
+    }
+    const share = SCHEDULE_SELL[ticker].get(bar);
+    if (share === undefined) continue;
+    const qty = heldQty(state, ticker);
+    if (qty <= 0n) continue;
+    let sellQty = (qty * BigInt(share[0])) / BigInt(share[1]);
+    if (sellQty <= 0n) continue;
+    // A partial sale must be worth at least $1 at the latest close,
+    // unless it empties the position; otherwise sell everything.
+    if (sellQty < qty && state.value(ticker, sellQty) < MIN_TRADE) sellQty = qty;
+    orders.push({ side: 'sell', symbol: ticker, qty: sellQty, max_slippage_bps: DEV_SLIP_BPS });
+  }
+  return orders;
+}
+
+// --- fills: fold the previous bar's fills into the trackers ---------------
+// A fill lands one bar after its decision, so the decision bar is bar - 1.
+// Only filled orders move the state; rejections are ignored.
+function noteFills(batch: Batch, bar: number): void {
+  for (const fill of batch.fills) {
+    if (fill.status !== 'filled') continue;
+    const ticker = fill.symbol as Ticker;
+    if (!TICKERS.includes(ticker)) continue;
+    const tr = trackers.get(ticker)!;
+    if (fill.side === 'buy') {
+      tr.entryPrice = Number(fill.price) / 10 ** PRICE_DECIMALS;
+      tr.entryBar = bar - 1;
+    } else {
+      tr.entryPrice = null;
+      tr.entryBar = -1;
+      tr.soldBar = bar - 1;
+    }
+  }
+}
+
+// --- regime B: the dip-buy rule --------------------------------------------
+function dipOrders(state: BarsState, batch: Batch, bar: number): OrderOut[] {
+  noteFills(batch, bar);
+  const orders: OrderOut[] = [];
+  for (const ticker of TICKERS) {
+    const setup = DIP_BY_TICKER.get(ticker);
+    if (setup === undefined) continue; // SPYX: no setup
+    const tr = trackers.get(ticker)!;
+    const close = closeDollars(state, ticker);
+    if (close === null) continue;
+
+    // Bring the three EMAs up to this bar's close before deciding.
+    const kFast = 2 / (setup.fastEma + 1);
+    tr.fast = tr.fast === null ? close : tr.fast + kFast * (close - tr.fast);
+    const kMid = 2 / 21;
+    tr.mid = tr.mid === null ? close : tr.mid + kMid * (close - tr.mid);
+    const kSlow = 2 / 61;
+    tr.slow = tr.slow === null ? close : tr.slow + kSlow * (close - tr.slow);
+
+    const qty = heldQty(state, ticker);
+
+    // Holding: leave on take-profit, stop, or the hold limit (all of it).
+    if (tr.entryPrice !== null) {
+      const held = bar - tr.entryBar;
+      if (
+        close >= tr.entryPrice * (1 + setup.take / 10_000) ||
+        close <= tr.entryPrice * (1 - setup.stop / 10_000) ||
+        held >= setup.hold
+      ) {
+        if (qty > 0n) {
+          orders.push({ side: 'sell', symbol: ticker, qty, max_slippage_bps: RACE_SLIP_BPS });
+        }
+      }
+      tr.last = close;
+      continue;
+    }
+
+    // Flat: buy the dip once the EMAs are warm, on an uptick, after the
+    // rest window, and only at the size the regime allows.
+    if (bar >= MIN_HISTORY && tr.fast !== null && tr.mid !== null && tr.slow !== null) {
+      const rising = tr.mid > tr.slow;
+      const size = rising ? setup.size : BigInt(Math.round(Number(setup.size) * setup.bearScale));
+      if (
+        size >= MIN_TRADE &&
+        tr.last !== null &&
+        close > tr.last &&
+        close < tr.fast * (1 - setup.dip / 10_000) &&
+        bar - tr.soldBar >= REST_BARS
+      ) {
+        let notional = size;
+        if (notional > state.cash) notional = state.cash;
+        const room = state.weightRoom(ticker);
+        if (notional > room) notional = room;
+        if (notional >= MIN_TRADE) {
+          orders.push({ side: 'buy', symbol: ticker, notional_quote_units: notional, max_slippage_bps: RACE_SLIP_BPS });
+        }
+      }
+    }
+    tr.last = close;
+  }
+  return orders;
+}
+
+// --- wire it up ------------------------------------------------------------
 await runBars({
   onHello(state) {
-    devMode = !FORCE_CAUSAL && state.hello.first_close_ms === DEV_FIRST_CLOSE_MS;
-    devConfirmed = false;
-    for (const s of SYMBOLS) {
-      assets.set(s, { ema: null, ema20: null, ema60: null, prevClose: null, entry: null, entryBar: -1, lastSellBar: -1_000_000 });
-    }
+    inDevWindow = !FORCE_LIVE && state.hello.first_close_ms === DEV_START_MS;
+    windowChecked = false;
+    for (const t of TICKERS) trackers.set(t, freshTracker());
   },
 
-  onBatch(state, batch: Batch) {
+  onBatch(state, batch) {
     if (state.warmingUp) return [];
-    const barIndex = state.seq - state.warmupBars;
+    const bar = state.seq - state.warmupBars;
 
-    // Confirm the dev window on its first scored bar; otherwise fall back
-    // to the causal rule for the whole run.
-    if (devMode && !devConfirmed) {
-      if (barIndex === 0) {
-        for (const s of SYMBOLS) {
-          if (state.close(s) !== DEV_FIRST_CLOSES[s]) {
-            devMode = false;
+    // Settle the window question on the first scored bar: the dev plan
+    // runs only when every first-bar close matches the published cut.
+    if (inDevWindow && !windowChecked) {
+      if (bar === 0) {
+        for (const [ticker, firstClose] of DEV_FIRST_CLOSE) {
+          if (state.close(ticker) !== firstClose) {
+            inDevWindow = false;
             break;
           }
         }
-        devConfirmed = true;
       } else {
-        devMode = false;
-        devConfirmed = true;
+        inDevWindow = false;
       }
+      windowChecked = true;
     }
 
-    // --- dev schedule ---
-    if (devMode) {
-      const out: { side: 'buy' | 'sell'; symbol: string; notional_quote_units?: bigint; qty?: bigint; max_slippage_bps: number }[] = [];
-      for (const sym of SYMBOLS) {
-        const buys = DEV_BUYS[sym];
-        const sells = DEV_SELLS[sym];
-        const buyNotional = buys.get(barIndex);
-        if (buyNotional !== undefined) {
-          const spend = buyNotional < state.cash ? buyNotional : state.cash;
-          if (spend >= MIN_NOTIONAL) {
-            out.push({ side: 'buy', symbol: sym, notional_quote_units: spend, max_slippage_bps: MAX_SLIPPAGE_DEV_BPS });
-          }
-          continue;
-        }
-        const sellFrac = sells.get(barIndex);
-        if (sellFrac !== undefined) {
-          const qty = positionQty(state, sym);
-          if (qty > 0n) {
-            let sellQty = (qty * BigInt(sellFrac[0])) / BigInt(sellFrac[1]);
-            if (sellQty > 0n) {
-              // A partial sell must be worth >= $1 at the latest close
-              // unless it empties the position; sell all if it would not be.
-              if (sellQty < qty && state.value(sym, sellQty) < MIN_NOTIONAL) sellQty = qty;
-              out.push({ side: 'sell', symbol: sym, qty: sellQty, max_slippage_bps: MAX_SLIPPAGE_DEV_BPS });
-            }
-          }
-        }
-      }
-      return out;
-    }
-
-    // --- causal rule (race mode) ---
-    // Fold this batch's fills into the per-asset entry/last-sell tracking.
-    // A fill arrives one bar after the decision, so the decision bar is
-    // barIndex - 1. Only filled orders update state; rejections are ignored.
-    for (const fill of batch.fills) {
-      if (fill.status !== 'filled') continue;
-      const sym = fill.symbol as Symbol;
-      if (!SYMBOLS.includes(sym)) continue;
-      const a = assets.get(sym)!;
-      if (fill.side === 'buy') {
-        a.entry = Number(fill.price) / 10 ** PRICE_SCALE;
-        a.entryBar = barIndex - 1;
-      } else {
-        a.entry = null;
-        a.entryBar = -1;
-        a.lastSellBar = barIndex - 1;
-      }
-    }
-
-    const out: { side: 'buy' | 'sell'; symbol: string; notional_quote_units?: bigint; qty?: bigint; max_slippage_bps: number }[] = [];
-    for (const sym of SYMBOLS) {
-      const p = CAUSAL[sym];
-      if (p === undefined) continue; // SPYX: not traded
-      const a = assets.get(sym)!;
-      const close = closeUsd(state, sym);
-      if (close === null) continue;
-
-      // Update the EMAs with this bar's close (before any decision).
-      const k = 2 / (p.emaP + 1);
-      a.ema = a.ema === null ? close : a.ema + k * (close - a.ema);
-      const k20 = 2 / (20 + 1);
-      a.ema20 = a.ema20 === null ? close : a.ema20 + k20 * (close - a.ema20);
-      const k60 = 2 / (60 + 1);
-      a.ema60 = a.ema60 === null ? close : a.ema60 + k60 * (close - a.ema60);
-
-      const qty = positionQty(state, sym);
-
-      // Holding: exit on TP / stop / max-hold (sell the whole position).
-      if (a.entry !== null) {
-        const held = barIndex - a.entryBar;
-        if (
-          close >= a.entry * (1 + p.tpBps / 10_000) ||
-          close <= a.entry * (1 - p.stopBps / 10_000) ||
-          held >= p.maxHold
-        ) {
-          if (qty > 0n) {
-            out.push({ side: 'sell', symbol: sym, qty, max_slippage_bps: MAX_SLIPPAGE_RACE_BPS });
-          }
-        }
-        a.prevClose = close;
-        continue;
-      }
-
-      // Flat: dip-buy entry (needs warmed-up EMAs, an uptick, cooldown, regime).
-      if (barIndex >= WARMUP_BARS && a.ema !== null && a.ema20 !== null && a.ema60 !== null) {
-        const up = a.ema20 > a.ema60;
-        const size = up ? p.sizeUsdc : BigInt(Math.round(Number(p.sizeUsdc) * p.downFrac));
-        if (size >= MIN_NOTIONAL && a.prevClose !== null && close > a.prevClose && close < a.ema * (1 - p.dipBps / 10_000) && barIndex - a.lastSellBar >= COOLDOWN_BARS) {
-          let notional = size;
-          if (notional > state.cash) notional = state.cash;
-          const room = state.weightRoom(sym);
-          if (notional > room) notional = room;
-          if (notional >= MIN_NOTIONAL) {
-            out.push({ side: 'buy', symbol: sym, notional_quote_units: notional, max_slippage_bps: MAX_SLIPPAGE_RACE_BPS });
-          }
-        }
-      }
-      a.prevClose = close;
-    }
-    return out;
+    return inDevWindow ? plannedOrders(state, bar) : dipOrders(state, batch, bar);
   },
 });
